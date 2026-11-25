@@ -691,6 +691,7 @@ async fn inflight_rpc_survives_rotation_and_preserves_completion_routing() {
     inflight.push(make_export_future(
         prepared_logs(&mut metrics, fixture.settings.build_static_metadata()),
         pool.take_logs(),
+        CancellationToken::new(),
     ));
     let old = timeout(Duration::from_secs(2), async {
         tokio::select! {
@@ -719,6 +720,7 @@ async fn inflight_rpc_survives_rotation_and_preserves_completion_routing() {
     inflight.push(make_export_future(
         prepared_logs(&mut metrics, fixture.settings.build_static_metadata()),
         pool.take_logs(),
+        CancellationToken::new(),
     ));
     let new = timeout(Duration::from_secs(2), async {
         tokio::select! {
