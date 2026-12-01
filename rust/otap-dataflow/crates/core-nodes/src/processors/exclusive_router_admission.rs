@@ -28,7 +28,15 @@ use std::time::{Duration, Instant};
 /// Shared wakeup slot used by exclusive-router admission scheduling.
 pub(crate) const EXCLUSIVE_ROUTER_WAKEUP_SLOT: WakeupSlot = WakeupSlot(0);
 
-/// Sparse re-probe cadence for blocked selected routes.
+/// First re-probe delay of a blocked selected route. Each further probe that
+/// still finds the route full doubles the delay, up to [`PROBE_INTERVAL`]: a
+/// route that drains quickly is retried within about a millisecond (a fixed
+/// 200 ms probe capped a router whose output kept filling at one channel's
+/// worth of messages per 200 ms), while a long-blocked route is still probed
+/// sparsely.
+pub(crate) const FIRST_PROBE_DELAY: Duration = Duration::from_millis(1);
+
+/// Sparse re-probe cadence for long-blocked selected routes (the maximum delay).
 pub(crate) const PROBE_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Policy for selected-route `Full` admission outcomes.
@@ -83,6 +91,7 @@ pub(crate) struct PendingRoute<PData, Meta> {
     pub(crate) port: PortName,
     pub(crate) data: PData,
     pub(crate) meta: Meta,
+    parked_at: Instant,
     next_probe_at: Instant,
 }
 
@@ -92,7 +101,8 @@ impl<PData, Meta> PendingRoute<PData, Meta> {
             port,
             data,
             meta,
-            next_probe_at: now + PROBE_INTERVAL,
+            parked_at: now,
+            next_probe_at: now + FIRST_PROBE_DELAY,
         }
     }
 
@@ -121,6 +131,8 @@ pub(crate) enum FullRouteHandling<PData> {
 pub(crate) struct ExclusiveRouteScheduler<PData, Meta> {
     policy: SelectedRouteAdmissionPolicy,
     pending_by_port: HashMap<PortName, PendingRoute<PData, Meta>>,
+    /// Current re-probe delay per blocked port (reset on each fresh park).
+    probe_delay_by_port: HashMap<PortName, Duration>,
     armed_wakeup: Option<ArmedWakeup>,
 }
 
@@ -130,6 +142,7 @@ impl<PData, Meta> ExclusiveRouteScheduler<PData, Meta> {
         Self {
             policy,
             pending_by_port: HashMap::new(),
+            probe_delay_by_port: HashMap::new(),
             armed_wakeup: None,
         }
     }
@@ -166,6 +179,9 @@ impl<PData, Meta> ExclusiveRouteScheduler<PData, Meta> {
                 }
 
                 let pending = PendingRoute::new(port.clone(), data, meta, now);
+                let _ = self
+                    .probe_delay_by_port
+                    .insert(port.clone(), FIRST_PROBE_DELAY);
                 let _ = self.pending_by_port.insert(port.clone(), pending);
                 if let Err(error) = self.sync_armed_wakeup(effect_handler) {
                     let pending = self
@@ -217,8 +233,14 @@ impl<PData, Meta> ExclusiveRouteScheduler<PData, Meta> {
     }
 
     /// Re-park a still-full selected route after wakeup re-probing.
-    pub fn repark_after_full(&mut self, pending: PendingRoute<PData, Meta>) {
+    pub fn repark_after_full(&mut self, mut pending: PendingRoute<PData, Meta>) {
         if self.policy.on_full == OnFullPolicy::Backpressure {
+            let delay = self
+                .probe_delay_by_port
+                .entry(pending.port.clone())
+                .or_insert(FIRST_PROBE_DELAY);
+            *delay = (*delay * 2).min(PROBE_INTERVAL);
+            pending.next_probe_at = pending.parked_at + *delay;
             let _ = self.pending_by_port.insert(pending.port.clone(), pending);
         }
     }
