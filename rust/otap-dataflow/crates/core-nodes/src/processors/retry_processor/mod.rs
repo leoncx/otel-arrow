@@ -352,6 +352,16 @@ pub struct RetryProcessor {
 
     config: RetryConfig,
     metrics: RetryMetrics,
+
+    /// PData messages this processor owns: accepted and neither ACKed nor
+    /// terminally NACKed yet (in flight downstream or waiting for a retry).
+    owned: usize,
+    /// At most this many owned messages: the capacity of the processor-local
+    /// delayed-resume queue (the input pdata channel capacity). Admission
+    /// pauses at the bound, so every retry finds a slot: a full retry queue
+    /// pushes back upstream instead of NACKing (which, upstream of a receiver
+    /// that already acknowledged, would lose the data).
+    max_owned: usize,
 }
 
 /// Factory function to create a SignalTypeRouter processor
@@ -368,7 +378,8 @@ pub fn create_retry_processor(
         }
     })?;
 
-    let retry = RetryProcessor::with_pipeline_ctx(pipeline_ctx, config)?;
+    let mut retry = RetryProcessor::with_pipeline_ctx(pipeline_ctx, config)?;
+    retry.max_owned = processor_config.input_pdata_channel.capacity.max(1);
 
     Ok(ProcessorWrapper::local(
         retry,
@@ -451,7 +462,13 @@ impl RetryProcessor {
             delays,
             config,
             metrics,
+            owned: 0,
+            max_owned: usize::MAX,
         })
+    }
+
+    fn release(&mut self) {
+        self.owned = self.owned.saturating_sub(1);
     }
 
     async fn handle_ack(
@@ -465,6 +482,7 @@ impl RetryProcessor {
         let recovered = RetryState::try_from(ack.unwind.route.calldata.clone())
             .is_ok_and(|state| state.retries > 0);
 
+        self.release();
         effect_handler.notify_ack(ack).await?;
         if recovered {
             self.metrics.record_message_recovered(signal);
@@ -489,6 +507,7 @@ impl RetryProcessor {
         effect_handler: &mut EffectHandler<OtapPdata>,
     ) -> Result<(), Error> {
         self.apply_exhaustion_action(&mut nack);
+        self.release();
         // Count only after the terminal NACK is handed back to the engine.
         effect_handler.notify_nack(nack).await?;
         self.metrics.record_message_terminated(signal, reason);
@@ -652,6 +671,7 @@ impl RetryProcessor {
             }
             Err(e) => {
                 // Other send errors cannot be converted into retryable NACKs.
+                self.release();
                 self.metrics
                     .record_message_terminated(signal, RetryTerminationReason::SendFailure);
                 Err(e.into())
@@ -678,6 +698,7 @@ impl Processor<OtapPdata> for RetryProcessor {
                 }
 
                 let deadline = now_f64() + self.config.max_elapsed_time.as_secs_f64();
+                self.owned += 1;
                 effect_handler.subscribe_to(
                     Interests::ACKS | Interests::NACKS | Interests::RETURN_DATA,
                     RetryState::new(deadline).into(),
@@ -719,6 +740,10 @@ impl Processor<OtapPdata> for RetryProcessor {
             },
         }
     }
+
+    fn accept_pdata(&self) -> bool {
+        self.owned < self.max_owned
+    }
 }
 
 impl RetryProcessor {
@@ -738,6 +763,8 @@ impl RetryProcessor {
             delays,
             config,
             metrics,
+            owned: 0,
+            max_owned: usize::MAX,
         }
     }
 }
@@ -1495,6 +1522,85 @@ mod test {
             .validate(|ctx| async move {
                 ctx.counters().assert(0, 0, 0, 0);
             });
+    }
+
+    /// Scenario: the processor owns as many messages as its delayed-resume queue
+    /// holds (the input pdata channel capacity), one of them waiting for a retry.
+    /// Guarantees: pdata admission pauses until an owned message is acknowledged,
+    /// so a retry never meets a full queue (no `cannot requeue` NACK that a
+    /// receiver which already acknowledged would turn into silent loss).
+    #[test]
+    fn test_retry_processor_pauses_admission_at_retry_capacity() {
+        let pipeline_ctx = create_test_pipeline_context();
+        let node = test_node("retry-processor-admission");
+        let rt: TestRuntime<OtapPdata> = TestRuntime::with_channel_capacities(100, 2);
+
+        let mut config = create_test_config();
+        config["max_elapsed_time"] = json!("1h");
+        let mut node_config = NodeUserConfig::new_processor_config(RETRY_PROCESSOR_URN);
+        node_config.config = config;
+
+        let proc = crate::processors::retry_processor::create_retry_processor(
+            pipeline_ctx,
+            node,
+            Arc::new(node_config),
+            rt.config(),
+            &otel_arrow_dfe_engine::capability::registry::Capabilities::empty(),
+        )
+        .expect("create processor");
+
+        rt.set_processor(proc)
+            .run_test(move |mut ctx| async move {
+                let (pipeline_completion_tx, _pipeline_completion_rx) =
+                    pipeline_completion_msg_channel(10);
+                ctx.set_pipeline_completion_sender(pipeline_completion_tx);
+
+                let mut attempts = Vec::new();
+                for i in 0..2_usize {
+                    assert!(ctx.accept_pdata(), "admission open below capacity ({i})");
+                    let pdata_in = create_test_pdata().test_subscribe_to(
+                        Interests::ACKS | Interests::NACKS | Interests::RETURN_DATA,
+                        TestCallData::new_with(i as u64, i).into(),
+                        4444,
+                    );
+                    ctx.process(Message::PData(pdata_in))
+                        .await
+                        .expect("process message");
+                    let mut output = ctx.drain_pdata().await;
+                    attempts.push(output.remove(0));
+                }
+                assert!(!ctx.accept_pdata(), "admission paused at capacity");
+
+                // A transient NACK: the message waits for its retry, still owned.
+                let failed = attempts.remove(0);
+                let (_, nack_msg) = next_nack(NackMsg::new("simulated downstream failure", failed))
+                    .expect("expected nack subscriber");
+                ctx.process(Message::nack_ctrl_msg(nack_msg))
+                    .await
+                    .expect("process nack");
+                assert!(
+                    ctx.next_local_control_deadline().is_some(),
+                    "retry scheduled"
+                );
+                assert!(!ctx.accept_pdata(), "a pending retry still holds its slot");
+
+                // The other message is acknowledged: its slot frees.
+                let (_, ack_msg) =
+                    next_ack(AckMsg::new(attempts.remove(0))).expect("expected ack subscriber");
+                ctx.process(Message::ack_ctrl_msg(ack_msg))
+                    .await
+                    .expect("process ack");
+                assert!(ctx.accept_pdata(), "admission reopens after an ACK");
+
+                assert_eq!(
+                    collect_retry_metrics(&mut ctx).await,
+                    RetryMetricSummary {
+                        retries_scheduled: 1,
+                        ..RetryMetricSummary::default()
+                    }
+                );
+            })
+            .validate(|_ctx| async move {});
     }
 
     fn test_retry_processor(

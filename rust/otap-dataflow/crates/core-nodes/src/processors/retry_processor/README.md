@@ -109,8 +109,11 @@ The `reason` attribute is bounded to:
 
 - Retry state is not durable across process restart.
 - Pending retries are bounded by the pdata channel capacity
-  (`policies.channel_capacity.pdata`). When that bound is reached, or the
-  processor is shutting down, the NACK is returned upstream with a
+  (`policies.channel_capacity.pdata`). The processor admits new pdata only
+  while it owns fewer messages (in flight downstream or waiting for a retry)
+  than that capacity, so a long downstream outage pushes back upstream
+  instead of failing retries. If the scheduler still refuses a retry (the
+  processor is shutting down), the NACK is returned upstream with a
   `cannot requeue` reason and counted as a `scheduling_failure` termination.
 - The implementation rejects configurations that would require absurd retry
   growth simulations.
