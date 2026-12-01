@@ -45,6 +45,10 @@ const fn default_max_segment_open_duration() -> Duration {
     Duration::from_secs(1)
 }
 
+const fn default_wal_flush_interval() -> Duration {
+    Duration::from_millis(25)
+}
+
 /// Default initial retry interval (1 second).
 const fn default_initial_retry_interval() -> Duration {
     Duration::from_secs(1)
@@ -152,6 +156,16 @@ pub struct DurableBufferConfig {
     )]
     pub max_segment_open_duration: Duration,
 
+    /// Interval between WAL syncs to stable storage (default: 25ms).
+    ///
+    /// Each WAL write reaches the operating system before its bundle is
+    /// acknowledged, so a killed process loses nothing that was acknowledged.
+    /// An OS crash or power loss can lose what was acknowledged since the last
+    /// sync. `0s` syncs every write: nothing acknowledged is lost, at the cost of
+    /// one sync per bundle.
+    #[serde(with = "humantime_serde", default = "default_wal_flush_interval")]
+    pub wal_flush_interval: Duration,
+
     // --- Retry Configuration ------------------------------------------------
     /// Initial retry delay after first NACK (default: 1s).
     ///
@@ -251,6 +265,7 @@ mod tests {
         assert_eq!(config.max_retry_interval, Duration::from_secs(30));
         assert!((config.retry_multiplier - 2.0).abs() < f64::EPSILON);
         assert_eq!(config.max_in_flight, 1000);
+        assert_eq!(config.wal_flush_interval, Duration::from_millis(25));
     }
 
     #[test]

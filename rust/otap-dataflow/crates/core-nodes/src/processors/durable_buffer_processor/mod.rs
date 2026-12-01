@@ -461,6 +461,7 @@ impl DurableBuffer {
             poll_interval: _,   // DurableBuffer timer, not engine config
             otlp_handling: _,   // DurableBuffer adapter concern
             max_segment_open_duration,
+            wal_flush_interval,
             initial_retry_interval: _, // DurableBuffer retry logic
             max_retry_interval: _,     // DurableBuffer retry logic
             retry_multiplier: _,       // DurableBuffer retry logic
@@ -469,6 +470,7 @@ impl DurableBuffer {
 
         let mut quiver_config = QuiverConfig::default();
         quiver_config.segment.max_open_duration = *max_segment_open_duration;
+        quiver_config.wal.flush_interval = *wal_flush_interval;
         quiver_config.retention.max_age = *max_age;
         quiver_config
     }
@@ -1856,6 +1858,17 @@ pub static DURABLE_BUFFER_FACTORY: ProcessorFactory<OtapPdata> = ProcessorFactor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wal_flush_interval_reaches_the_engine() {
+        let config: DurableBufferConfig =
+            serde_json::from_str(r#"{"path": "/tmp/test", "wal_flush_interval": "0s"}"#).unwrap();
+        let quiver = DurableBuffer::build_quiver_config(&config);
+        assert_eq!(quiver.wal.flush_interval, Duration::ZERO);
+        let config: DurableBufferConfig = serde_json::from_str(r#"{"path": "/tmp/test"}"#).unwrap();
+        let quiver = DurableBuffer::build_quiver_config(&config);
+        assert_eq!(quiver.wal.flush_interval, Duration::from_millis(25));
+    }
     use arrow::array::Int32Array;
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
@@ -1929,6 +1942,7 @@ mod tests {
             poll_interval: Duration::from_millis(100),
             otlp_handling: OtlpHandling::PassThrough,
             max_segment_open_duration: Duration::from_secs(60),
+            wal_flush_interval: Duration::from_millis(25),
             initial_retry_interval: Duration::from_secs(1),
             max_retry_interval: Duration::from_secs(30),
             retry_multiplier: 2.0,
@@ -2396,6 +2410,7 @@ mod tests {
             poll_interval: Duration::from_millis(100),
             otlp_handling: OtlpHandling::PassThrough,
             max_segment_open_duration: Duration::from_secs(1),
+            wal_flush_interval: Duration::from_millis(25),
             initial_retry_interval: Duration::from_secs(1),
             max_retry_interval: Duration::from_secs(30),
             retry_multiplier: 2.0,
@@ -2445,6 +2460,7 @@ mod tests {
             poll_interval: Duration::from_millis(100),
             otlp_handling: OtlpHandling::PassThrough,
             max_segment_open_duration: Duration::from_secs(1),
+            wal_flush_interval: Duration::from_millis(25),
             initial_retry_interval: Duration::from_secs(1),
             max_retry_interval: Duration::from_secs(30),
             retry_multiplier: 2.0,
@@ -2505,6 +2521,7 @@ mod tests {
             poll_interval: Duration::from_millis(100),
             otlp_handling: OtlpHandling::PassThrough,
             max_segment_open_duration: Duration::from_secs(1),
+            wal_flush_interval: Duration::from_millis(25),
             initial_retry_interval: Duration::from_secs(1),
             max_retry_interval: Duration::from_secs(30),
             retry_multiplier: 2.0,
@@ -2664,6 +2681,7 @@ mod tests {
             poll_interval: Duration::from_millis(100),
             otlp_handling: OtlpHandling::PassThrough,
             max_segment_open_duration: Duration::from_secs(1),
+            wal_flush_interval: Duration::from_millis(25),
             initial_retry_interval: Duration::from_secs(1),
             max_retry_interval: Duration::from_secs(30),
             retry_multiplier: 2.0,
