@@ -834,6 +834,11 @@ impl ActiveWalFile {
             .as_mut()
             .ok_or(WalError::InternalError("file handle unavailable"))?;
         file.write_all(&self.entry_buffer).await?;
+        // Write-through: tokio may still be writing the last chunk on a blocking
+        // thread when `write_all` returns. Wait until the entry has reached the
+        // OS, so an entry acknowledged upstream survives a killed process. This
+        // does not sync to stable storage (the flush policy does).
+        file.flush().await?;
 
         // Adaptive shrinking: keep buffer sized appropriately for typical usage
         self.maybe_shrink_entry_buffer(total_size);

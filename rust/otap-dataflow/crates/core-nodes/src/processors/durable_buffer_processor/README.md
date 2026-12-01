@@ -55,6 +55,12 @@ config:
   # Lower values reduce latency but increase I/O overhead.
   max_segment_open_duration: 1s
 
+  # Interval between WAL syncs to stable storage (default: 25ms).
+  # Each WAL write reaches the OS before its bundle is acknowledged (a killed
+  # process loses nothing acknowledged); an OS crash or power loss can lose
+  # what was acknowledged since the last sync. 0s syncs every write.
+  wal_flush_interval: 25ms
+
   # OTLP handling mode (default: pass_through)
   # - pass_through: Store OTLP as opaque binary, very CPU efficient
   # - convert_to_arrow: Convert to Arrow format, enables querying but higher CPU
