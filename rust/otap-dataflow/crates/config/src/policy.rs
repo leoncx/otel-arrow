@@ -1044,6 +1044,11 @@ pub enum MemoryLimiterSource {
     Cgroup,
     /// Use process RSS only.
     Rss,
+    /// Use the memory the process owns only: RSS without file-backed pages, which
+    /// the OS can drop at any time (memory-mapped files such as durable buffer
+    /// segments). Linux `RssAnon + RssShmem` (`/proc/self/status`), macOS
+    /// `phys_footprint`, Windows private commit (`PagefileUsage`).
+    Private,
     /// Use jemalloc resident bytes only.
     JemallocResident,
 }
