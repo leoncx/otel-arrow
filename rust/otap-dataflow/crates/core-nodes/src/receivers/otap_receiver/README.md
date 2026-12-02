@@ -67,6 +67,12 @@ config:
   # Optional RPC timeout.
   timeout: 30s
 
+  # Also serve OTLP/gRPC (LogsService, MetricsService, TraceService) on this
+  # port, as the Collector's `otelarrow` receiver does (default: false). OTLP
+  # requests use the same gRPC settings and report the OTLP receiver's
+  # `receiver.otlp.*` metric sets.
+  serve_otlp: false
+
   # Optional server TLS or mTLS settings.
   # tls:
   #   cert_file: /path/to/server.crt

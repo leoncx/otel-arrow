@@ -30,7 +30,7 @@ use http::{Request, Response};
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_engine::admission::{AdmissionContext, AdmissionDecision, SharedAdmissionGate};
 use otel_arrow_dfe_engine::capability::auth::AuthorizedIdentity;
-use otel_arrow_dfe_engine::control::NackMsg;
+use otel_arrow_dfe_engine::control::{CallData, NackMsg};
 use otel_arrow_dfe_engine::pdata_context::{Arrival, ArrivalHeaders, Claims};
 use otel_arrow_dfe_engine::shared::capability::auth::bearer_token_authorizer::BearerTokenAuthorizer;
 use otel_arrow_dfe_engine::shared::receiver::EffectHandler;
@@ -271,6 +271,8 @@ struct OtapBatchService {
     metrics: Arc<Mutex<OtlpReceiverMetrics>>,
     signal: SignalType,
     rate_limit: Option<GrpcRateLimitContext>,
+    /// Appended to the subscription calldata (see [`ServerCommon::with_calldata_tag`]).
+    calldata_tag: Option<u64>,
 }
 
 impl OtapBatchService {
@@ -287,7 +289,13 @@ impl OtapBatchService {
             metrics,
             signal,
             rate_limit,
+            calldata_tag: None,
         }
+    }
+
+    const fn with_calldata_tag(mut self, tag: Option<u64>) -> Self {
+        self.calldata_tag = tag;
+        self
     }
 }
 
@@ -356,6 +364,7 @@ impl UnaryService<OtapPdata> for OtapBatchService {
         let state = self.state.take();
         let metrics = self.metrics.clone();
         let signal = self.signal;
+        let calldata_tag = self.calldata_tag;
         Box::pin(async move {
             let processing = metrics.lock().boundary.processing();
             let completed = processing.run(|processing| {
@@ -416,9 +425,13 @@ impl UnaryService<OtapPdata> for OtapBatchService {
                     })?;
                 let mut otap_batch = otap_batch.with_metadata(context);
                 if let Some((guard, _)) = &cancel_rx {
+                    let mut calldata: CallData = guard.key.into();
+                    if let Some(tag) = calldata_tag {
+                        calldata.push(tag.into());
+                    }
                     effect_handler.subscribe_to(
                         Interests::ACKS | Interests::NACKS,
-                        guard.key.into(),
+                        calldata,
                         &mut otap_batch,
                     );
                 }
@@ -600,6 +613,7 @@ pub struct ServerCommon {
     settings: OtlpServerSettings,
     metrics: Arc<Mutex<OtlpReceiverMetrics>>,
     rate_limiter: Option<SharedAdmissionGate>,
+    calldata_tag: Option<u64>,
 }
 
 impl ServerCommon {
@@ -622,7 +636,19 @@ impl ServerCommon {
             settings: settings.clone(),
             metrics,
             rate_limiter,
+            calldata_tag: None,
         }
+    }
+
+    /// Appends `tag` to the calldata of every wait-for-result subscription, so a
+    /// receiver that also routes Acks of another protocol (the OTAP receiver
+    /// serving OTLP on its port) can tell them apart: a tagged calldata has two
+    /// words, an untagged slot key one. Strip the tag before
+    /// [`AckSlot::route_response`].
+    #[must_use]
+    pub fn with_calldata_tag(mut self, tag: u64) -> Self {
+        self.calldata_tag = Some(tag);
+        self
     }
 
     fn exhausted_rate_limit_response(&self) -> Option<Response<Body>> {
@@ -697,7 +723,8 @@ impl Service<Request<Body>> for LogsServiceServer {
                     common.metrics.clone(),
                     SignalType::Logs,
                     rate_limit,
-                );
+                )
+                .with_calldata_tag(common.calldata_tag);
                 Box::pin(async move { Ok(grpc.unary(service, req).await) })
             }
             _ => Box::pin(async move { Ok(unimplemented_resp()) }),
@@ -756,7 +783,8 @@ impl Service<Request<Body>> for MetricsServiceServer {
                     common.metrics.clone(),
                     SignalType::Metrics,
                     rate_limit,
-                );
+                )
+                .with_calldata_tag(common.calldata_tag);
                 Box::pin(async move { Ok(grpc.unary(service, req).await) })
             }
             _ => Box::pin(async move { Ok(unimplemented_resp()) }),
@@ -815,7 +843,8 @@ impl Service<Request<Body>> for TraceServiceServer {
                     common.metrics.clone(),
                     SignalType::Traces,
                     rate_limit,
-                );
+                )
+                .with_calldata_tag(common.calldata_tag);
                 Box::pin(async move { Ok(grpc.unary(service, req).await) })
             }
             _ => Box::pin(async move { Ok(unimplemented_resp()) }),

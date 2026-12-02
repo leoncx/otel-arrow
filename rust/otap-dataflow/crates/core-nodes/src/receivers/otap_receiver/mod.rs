@@ -21,8 +21,13 @@ use otel_arrow_dfe_otap::grpc::otap::server::{
     ArrowLogsServiceImpl, ArrowMetricsServiceImpl, ArrowTracesServiceImpl, OtapReceiverTelemetry,
     OtapStreamTaskManager, Settings,
 };
+use otel_arrow_dfe_otap::grpc::otlp::server::{
+    LogsServiceServer, MetricsServiceServer, OtlpServerSettings, TraceServiceServer,
+};
 use otel_arrow_dfe_otap::memory_pressure_layer::{MemoryPressureLayer, ReceiverRejectionMetrics};
+use otel_arrow_dfe_otap::otlp::metrics::OtlpReceiverMetrics;
 use otel_arrow_dfe_otap::pdata::OtapPdata;
+use otel_arrow_dfe_otap::receiver::ack::{self as otlp_ack, AckRegistry, AckSlot};
 use otel_arrow_dfe_otap::tls_utils::{build_tls_acceptor, create_tls_stream};
 use otel_arrow_dfe_otap::{OTAP_RECEIVER_FACTORIES, grpc};
 
@@ -104,6 +109,13 @@ pub struct Config {
         deserialize_with = "deserialize_positive_max_concurrent_requests_per_stream"
     )]
     max_concurrent_requests_per_stream: NonZeroUsize,
+
+    /// Also serve OTLP/gRPC (`LogsService`, `MetricsService`, `TraceService`) on the same
+    /// port, as the Collector's `otelarrow` receiver does, so OTLP clients and OTel Arrow
+    /// clients can share one endpoint. OTLP requests follow the same gRPC settings
+    /// (compression, message size, `wait_for_result`, concurrency per signal).
+    #[serde(default)]
+    serve_otlp: bool,
 
     /// Capacity of the per-stream channel buffering outgoing batch-status responses to the client.
     ///
@@ -198,6 +210,22 @@ pub struct OTAPReceiver {
     config: Config,
     metrics: Arc<SharedOtapReceiverMetrics>,
     admission_state: SharedReceiverAdmissionState,
+    /// Metrics of the OTLP services, when `serve_otlp` is set.
+    otlp_metrics: Option<Arc<Mutex<OtlpReceiverMetrics>>>,
+}
+
+/// Tag appended to the calldata of OTLP wait-for-result subscriptions ("otlp"), so
+/// their Acks are told apart from the OTAP streams' (one-word slot keys).
+const OTLP_CALLDATA_TAG: u64 = 0x6f74_6c70;
+
+/// Strips the OTLP tag from a calldata; `true` when it was an OTLP subscription.
+fn take_otlp_tag(calldata: &mut otel_arrow_dfe_engine::control::CallData) -> bool {
+    if calldata.len() == 2 && u64::from(calldata[1]) == OTLP_CALLDATA_TAG {
+        let _ = calldata.pop();
+        true
+    } else {
+        false
+    }
 }
 
 /// Declares the OTAP receiver as a shared receiver factory
@@ -267,12 +295,16 @@ impl OTAPReceiver {
             OtapReceiverMetrics::register(&pipeline_ctx),
         ));
 
+        let otlp_metrics = config
+            .serve_otlp
+            .then(|| Arc::new(Mutex::new(OtlpReceiverMetrics::register(&pipeline_ctx))));
         Ok(OTAPReceiver {
             config,
             metrics,
             admission_state: SharedReceiverAdmissionState::from_process_state(
                 &pipeline_ctx.memory_pressure_state(),
             ),
+            otlp_metrics,
         })
     }
 
@@ -347,6 +379,26 @@ impl OTAPReceiver {
                 metrics.record_acknowledgement(signal, Outcome::Failure);
             }
             RouteResponse::None => {}
+        }
+    }
+
+    /// Records the outcome of an Ack or Nack routed to an OTLP request.
+    fn handle_otlp_response(
+        &mut self,
+        signal: SignalType,
+        resp: otlp_ack::RouteResponse,
+        sent: Outcome,
+    ) {
+        let Some(metrics) = &self.otlp_metrics else {
+            return;
+        };
+        let mut metrics = metrics.lock();
+        match resp {
+            otlp_ack::RouteResponse::Sent => metrics.record_acknowledgement(signal, sent),
+            otlp_ack::RouteResponse::Expired | otlp_ack::RouteResponse::Invalid => {
+                metrics.record_acknowledgement(signal, Outcome::Failure);
+            }
+            otlp_ack::RouteResponse::None => {}
         }
     }
 
@@ -691,6 +743,52 @@ impl shared::Receiver<OtapPdata> for OTAPReceiver {
             .as_ref()
             .and_then(|t| t.handshake_timeout);
 
+        // OTLP on the same port (`serve_otlp`): the OTLP receiver's services, their
+        // wait-for-result subscriptions tagged so their Acks are routed apart.
+        let otlp_registry = AckRegistry::default();
+        let otlp_services = self.otlp_metrics.clone().map(|otlp_metrics| {
+            let otlp_settings = OtlpServerSettings::from(&self.config.grpc);
+            let slot = || {
+                otlp_settings
+                    .wait_for_result
+                    .then(|| AckSlot::new(otlp_settings.max_concurrent_requests.max(1)))
+            };
+            let registry = AckRegistry::new(slot(), slot(), slot());
+            let mut logs = LogsServiceServer::new(
+                effect_handler.clone(),
+                &otlp_settings,
+                otlp_metrics.clone(),
+                None,
+                registry.logs.clone(),
+            );
+            logs.common = logs.common.with_calldata_tag(OTLP_CALLDATA_TAG);
+            let mut metrics = MetricsServiceServer::new(
+                effect_handler.clone(),
+                &otlp_settings,
+                otlp_metrics.clone(),
+                None,
+                registry.metrics.clone(),
+            );
+            metrics.common = metrics.common.with_calldata_tag(OTLP_CALLDATA_TAG);
+            let mut traces = TraceServiceServer::new(
+                effect_handler.clone(),
+                &otlp_settings,
+                otlp_metrics,
+                None,
+                registry.traces.clone(),
+            );
+            traces.common = traces.common.with_calldata_tag(OTLP_CALLDATA_TAG);
+            (registry, logs, metrics, traces)
+        });
+        let (otlp_registry, otlp_servers) = match otlp_services {
+            Some((registry, logs, metrics, traces)) => (registry, Some((logs, metrics, traces))),
+            None => (otlp_registry, None),
+        };
+
+        let (otlp_logs, otlp_metrics_server, otlp_traces) = match otlp_servers {
+            Some((l, m, t)) => (Some(l), Some(m), Some(t)),
+            None => (None, None, None),
+        };
         let server = server_builder
             .layer(MemoryPressureLayer::with_metrics(
                 self.admission_state.clone(),
@@ -699,7 +797,10 @@ impl shared::Receiver<OtapPdata> for OTAPReceiver {
             .layer(MiddlewareLayer::new(ZstdRequestHeaderAdapter::default()))
             .add_service(logs_server)
             .add_service(metrics_server)
-            .add_service(traces_server);
+            .add_service(traces_server)
+            .add_optional_service(otlp_logs)
+            .add_optional_service(otlp_metrics_server)
+            .add_optional_service(otlp_traces);
 
         let grpc_shutdown = CancellationToken::new();
         let server_task = {
@@ -746,13 +847,18 @@ impl shared::Receiver<OtapPdata> for OTAPReceiver {
                 if clock::now() >= deadline {
                     if let Some(reason) = draining_reason.as_deref() {
                         states.force_shutdown(reason);
+                        otlp_registry.force_shutdown(reason);
                     }
                     drain_deadline_sleep = None;
                 } else if drain_deadline_sleep.is_none() {
                     drain_deadline_sleep = Some(clock::sleep_until(deadline));
                 }
 
-                if server_task_done && states.is_empty() && stream_tasks.is_empty() {
+                if server_task_done
+                    && states.is_empty()
+                    && otlp_registry.is_empty()
+                    && stream_tasks.is_empty()
+                {
                     match effect_handler.notify_receiver_drained().await {
                         Ok(()) => terminal_deadline = Some(deadline),
                         Err(error) => terminal_error = Some(error),
@@ -793,23 +899,43 @@ impl shared::Receiver<OtapPdata> for OTAPReceiver {
                             otel_info!("otap_receiver.shutdown");
                             grpc_shutdown.cancel();
                             states.force_shutdown(&reason);
+                            otlp_registry.force_shutdown(&reason);
                             stream_tasks.close();
                             terminal_deadline = Some(deadline);
                             break;
                         }
                         Ok(NodeControlMsg::CollectTelemetry { mut metrics_reporter }) => {
                             _ = self.metrics.lock().report(&mut metrics_reporter);
+                            if let Some(otlp) = &self.otlp_metrics {
+                                _ = otlp.lock().report(&mut metrics_reporter);
+                            }
                         }
                         Ok(NodeControlMsg::MemoryPressureChanged { update }) => {
                             self.admission_state.apply(update);
                         }
-                        Ok(NodeControlMsg::Ack(ack)) => {
-                            let (signal, response) = self.route_ack_response(&states, ack);
-                            self.handle_ack_response(signal, response);
+                        Ok(NodeControlMsg::Ack(mut ack)) => {
+                            if take_otlp_tag(&mut ack.unwind.route.calldata) {
+                                self.handle_otlp_response(
+                                    ack.accepted.signal_type(),
+                                    otlp_ack::route_ack_response(&otlp_registry, ack),
+                                    Outcome::Success,
+                                );
+                            } else {
+                                let (signal, response) = self.route_ack_response(&states, ack);
+                                self.handle_ack_response(signal, response);
+                            }
                         }
-                        Ok(NodeControlMsg::Nack(nack)) => {
-                            let (signal, response) = self.route_nack_response(&states, nack);
-                            self.handle_nack_response(signal, response);
+                        Ok(NodeControlMsg::Nack(mut nack)) => {
+                            if take_otlp_tag(&mut nack.unwind.route.calldata) {
+                                self.handle_otlp_response(
+                                    nack.refused.signal_type(),
+                                    otlp_ack::route_nack_response(&otlp_registry, nack),
+                                    Outcome::Refused,
+                                );
+                            } else {
+                                let (signal, response) = self.route_nack_response(&states, nack);
+                                self.handle_nack_response(signal, response);
+                            }
                         }
                         Err(e) => {
                             terminal_error = Some(Error::ChannelRecvError(e));
@@ -853,6 +979,7 @@ impl shared::Receiver<OtapPdata> for OTAPReceiver {
                         // remaining in-flight wait_for_result subscriptions to fail so
                         // the runtime can eventually observe ReceiverDrained.
                         states.force_shutdown(reason);
+                        otlp_registry.force_shutdown(reason);
                     }
                     drain_deadline_sleep = None;
                 }
@@ -2532,6 +2659,129 @@ mod tests {
             .set_receiver(receiver)
             .run_test(nack_scenario(grpc_endpoint, telemetry)) // Use NACK-specific scenario
             .run_validation_concurrent(nack_validation_procedure()); // Use NACK-specific validation
+    }
+
+    /// Scenario: with `serve_otlp`, an OTLP/gRPC client and an OTAP stream share the
+    /// receiver's port; the OTLP requests wait for their own Ack or Nack and the OTAP
+    /// stream for its own.
+    /// Guarantees: OTLP Acks and Nacks are routed to the OTLP request they belong to
+    /// (tagged calldata), never to an OTAP stream, and the OTAP stream is unaffected.
+    #[test]
+    fn test_otap_receiver_serves_otlp_on_the_same_port() {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::collector::logs::v1::{
+            ExportLogsServiceRequest, logs_service_client::LogsServiceClient,
+        };
+        use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::{
+            LogRecord, ResourceLogs, ScopeLogs,
+        };
+        let test_runtime = TestRuntime::new();
+        let grpc_port = otel_arrow_dfe_test_net::pick_unused_loopback_tcp_port();
+        let grpc_endpoint = format!("http://127.0.0.1:{grpc_port}");
+        let node_config = Arc::new(NodeUserConfig::new_receiver_config(OTAP_RECEIVER_URN));
+        let telemetry_registry_handle =
+            otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle::new();
+        let controller_ctx =
+            otel_arrow_dfe_engine::context::ControllerContext::new(telemetry_registry_handle);
+        let pipeline_ctx =
+            controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
+        let config = serde_json::json!({
+            "listening_addr": format!("127.0.0.1:{grpc_port}"),
+            "response_stream_channel_size": 100,
+            "max_concurrent_requests": 100,
+            "wait_for_result": true,
+            "serve_otlp": true,
+        });
+        let receiver = ReceiverWrapper::shared(
+            OTAPReceiver::from_config(pipeline_ctx, &config).unwrap(),
+            test_node(test_runtime.config().name.clone()),
+            node_config,
+            test_runtime.config(),
+        );
+        let request = || ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                scope_logs: vec![ScopeLogs {
+                    log_records: vec![LogRecord {
+                        severity_text: "INFO".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        test_runtime
+            .set_receiver(receiver)
+            .run_test(move |ctx: TestContext<OtapPdata>| {
+                Box::pin(async move {
+                    let mut otlp = LogsServiceClient::connect(grpc_endpoint.clone())
+                        .await
+                        .expect("OTLP client connects to the OTAP port");
+                    let _ = otlp
+                        .export(request())
+                        .await
+                        .expect("OTLP request acknowledged");
+                    let refused = otlp
+                        .export(request())
+                        .await
+                        .expect_err("OTLP request refused");
+                    assert!(
+                        refused.message().contains("refused for the test"),
+                        "{refused:?}"
+                    );
+                    let mut arrow = ArrowLogsServiceClient::connect(grpc_endpoint.clone())
+                        .await
+                        .expect("OTAP client connects");
+                    #[allow(tail_expr_drop_order)]
+                    let logs_stream = stream! {
+                        let mut producer = Producer::new();
+                        let mut logs_records = create_otap_batch(0, ArrowPayloadType::Logs);
+                        yield producer.produce_bar(&mut logs_records).unwrap();
+                    };
+                    let response = arrow
+                        .arrow_logs(logs_stream)
+                        .await
+                        .expect("OTAP stream answered");
+                    validate_batch_responses(
+                        response.into_inner(),
+                        0,
+                        "Successfully received",
+                        1,
+                        "logs",
+                    )
+                    .await;
+                    ctx.send_shutdown(Instant::now(), "Test")
+                        .await
+                        .expect("Failed to send Shutdown");
+                }) as Pin<Box<dyn Future<Output = ()>>>
+            })
+            .run_validation_concurrent(|mut ctx: NotSendValidateContext<OtapPdata>| {
+                Box::pin(async move {
+                    macro_rules! recv {
+                        () => {
+                            timeout(Duration::from_secs(3), ctx.recv())
+                                .await
+                                .expect("Timed out waiting for a batch")
+                                .expect("No batch received")
+                        };
+                    }
+                    let first = recv!();
+                    let (_, ack) = next_ack(AckMsg::new(first)).expect("OTLP request waits");
+                    ctx.send_control_msg(NodeControlMsg::Ack(ack))
+                        .await
+                        .unwrap();
+                    let second = recv!();
+                    let (_, nack) = next_nack(NackMsg::new("refused for the test", second))
+                        .expect("OTLP request waits");
+                    ctx.send_control_msg(NodeControlMsg::Nack(nack))
+                        .await
+                        .unwrap();
+                    let third = recv!();
+                    let (_, ack) = next_ack(AckMsg::new(third)).expect("OTAP batch waits");
+                    ctx.send_control_msg(NodeControlMsg::Ack(ack))
+                        .await
+                        .unwrap();
+                }) as Pin<Box<dyn Future<Output = ()>>>
+            });
     }
 
     // When wait_for_result is enabled, shutdown must resolve every in-flight batch
