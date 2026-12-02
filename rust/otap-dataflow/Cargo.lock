@@ -7994,6 +7994,7 @@ dependencies = [
  "futures",
  "futures-core",
  "http",
+ "libc",
  "linkme",
  "memory-stats",
  "nix 0.31.4",

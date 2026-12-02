@@ -409,6 +409,8 @@ pub enum MemorySampleSource {
     Cgroup,
     /// Process RSS.
     Rss,
+    /// Memory the process owns (RSS without file-backed pages).
+    Private,
     /// jemalloc resident bytes.
     JemallocResident,
 }
@@ -420,6 +422,7 @@ impl MemorySampleSource {
         match self {
             Self::Cgroup => "cgroup",
             Self::Rss => "rss",
+            Self::Private => "private",
             Self::JemallocResident => "jemalloc_resident",
         }
     }
@@ -735,6 +738,15 @@ impl MemoryUsageSampler {
                 }
                 (Box::new(RssProbe), None)
             }
+            MemoryLimiterSource::Private => {
+                if private_bytes().is_none() {
+                    return Err(
+                        "memory limiter source `private` requested, but private memory sampling is unavailable"
+                            .to_string(),
+                    );
+                }
+                (Box::new(PrivateProbe), None)
+            }
             MemoryLimiterSource::JemallocResident => {
                 #[cfg(all(not(windows), feature = "jemalloc"))]
                 {
@@ -795,6 +807,7 @@ impl MemoryUsageSampler {
     fn for_tests(source: MemorySampleSource) -> Self {
         let usage_probe: Box<dyn MemoryUsageProbe> = match source {
             MemorySampleSource::Rss => Box::new(RssProbe),
+            MemorySampleSource::Private => Box::new(PrivateProbe),
             MemorySampleSource::Cgroup => {
                 panic!("cgroup test probe must be constructed explicitly")
             }
@@ -967,6 +980,82 @@ impl MemoryUsageProbe for RssProbe {
                 source: MemorySampleSource::Rss,
             })
             .ok_or_else(|| "failed to sample process RSS".to_string())
+    }
+}
+
+/// Memory the process owns: RSS without file-backed pages (memory-mapped files are
+/// page cache the OS can reclaim; counting them makes a process that maps large
+/// files, like the durable buffer's segments, look like it is running out of
+/// memory).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn private_bytes() -> Option<u64> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    parse_private_kib(&status).map(|kib| kib << 10)
+}
+
+/// `RssAnon + RssShmem` from `/proc/<pid>/status`, in KiB.
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+fn parse_private_kib(status: &str) -> Option<u64> {
+    let field = |name: &str| {
+        status.lines().find_map(|line| {
+            line.strip_prefix(name)?
+                .trim()
+                .strip_suffix("kB")?
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+    };
+    Some(field("RssAnon:")? + field("RssShmem:").unwrap_or(0))
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn private_bytes() -> Option<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
+    // SAFETY: `info` is a `rusage_info_v2`, the structure `RUSAGE_INFO_V2` asks
+    // `proc_pid_rusage` to fill; it is only read after a successful call.
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V2,
+            info.as_mut_ptr().cast::<libc::rusage_info_t>(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: the call succeeded and filled the structure.
+    Some(unsafe { info.assume_init() }.ri_phys_footprint)
+}
+
+#[cfg(windows)]
+fn private_bytes() -> Option<u64> {
+    // `virtual_mem` is `PROCESS_MEMORY_COUNTERS::PagefileUsage`: the private commit.
+    memory_stats::memory_stats().map(|stats| stats.virtual_mem as u64)
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+)))]
+fn private_bytes() -> Option<u64> {
+    None
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PrivateProbe;
+
+impl MemoryUsageProbe for PrivateProbe {
+    fn sample_usage(&mut self) -> Result<MemorySample, String> {
+        private_bytes()
+            .map(|usage_bytes| MemorySample {
+                usage_bytes,
+                source: MemorySampleSource::Private,
+            })
+            .ok_or_else(|| "failed to sample process private memory".to_string())
     }
 }
 
@@ -1609,5 +1698,20 @@ mod tests {
         assert_eq!(tick.pre_purge_usage_bytes, None);
         assert!(tick.purge_duration.is_none());
         assert_eq!(tick.current_level, MemoryPressureLevel::Hard);
+    }
+
+    #[test]
+    fn private_memory_is_anonymous_plus_shared() {
+        let status = "Name:\tgunghui\nVmRSS:\t  1048576 kB\nRssAnon:\t   204800 kB\nRssFile:\t   839680 kB\nRssShmem:\t     4096 kB\n";
+        assert_eq!(parse_private_kib(status), Some(204_800 + 4_096));
+        assert_eq!(parse_private_kib("VmRSS:\t1 kB\n"), None);
+    }
+
+    #[test]
+    fn private_source_samples_this_process() {
+        let mut sampler = MemoryUsageSampler::new(MemoryLimiterSource::Private).unwrap();
+        let sample = sampler.sample().unwrap();
+        assert_eq!(sample.source, MemorySampleSource::Private);
+        assert!(sample.usage_bytes > 0);
     }
 }

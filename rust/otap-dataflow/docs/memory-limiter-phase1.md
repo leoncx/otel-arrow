@@ -190,6 +190,7 @@ Mode is set at startup and cannot be changed while the process is running.
 | `auto` | Cgroup working set if available, otherwise RSS, otherwise jemalloc resident |
 | `cgroup` | Cgroup working set (v1 and v2 supported); fails if no cgroup controller detected |
 | `rss` | Process RSS via the `memory_stats` crate |
+| `private` | Memory the process owns: RSS without file-backed pages (Linux `RssAnon + RssShmem`, macOS `phys_footprint`, Windows private commit) |
 | `jemalloc_resident` | jemalloc resident bytes; requires `jemalloc` feature |
 <!-- markdownlint-enable MD013 -->
 
@@ -205,6 +206,9 @@ consistent with how container orchestrators report memory usage.
   cgroup.
 - For a plain Linux process started from a shell without a meaningful cgroup
   memory limit, explicit `soft_limit` and `hard_limit` are typically required.
+- Prefer `private` over `rss` when the process maps large files (for example
+  durable buffer segments): their pages count in RSS although the OS can drop
+  them at any time.
 - `jemalloc_resident` is a resident-memory signal, not a live-allocation
   signal. It is not a recovery-oriented alternative to `rss`.
 
