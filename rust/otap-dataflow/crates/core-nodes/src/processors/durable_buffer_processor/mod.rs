@@ -294,6 +294,13 @@ fn retention_loss_delta(
 pub struct DurableBuffer {
     /// The Quiver engine state (lazy initialized on first message).
     engine_state: EngineState,
+    /// Exclusive lock on this core's data directory, held while the engine is open.
+    /// During a live `replace`, the controller starts the new generation before it
+    /// drains the old one, and an overlapping binary upgrade runs two processes on
+    /// the same directory: without the lock, two Quiver engines would share the WAL
+    /// and the segment numbering (a segment written by one makes the other's write
+    /// of the same number fail, and that bundle is lost).
+    dir_lock: Option<std::fs::File>,
 
     /// Map of in-flight bundles awaiting downstream ACK/NACK.
     /// Key is the (segment_seq, bundle_index) pair encoded as a u128 for fast lookup.
@@ -397,6 +404,7 @@ impl DurableBuffer {
 
         Ok(Self {
             engine_state: EngineState::Uninitialized,
+            dir_lock: None,
             pending_bundles: HashMap::new(),
             deferred_retry_state: DeferredRetryState::new(),
             config,
@@ -595,28 +603,32 @@ impl DurableBuffer {
     /// Lazily initialize the Quiver engine on first use.
     async fn ensure_engine_initialized(&mut self) -> Result<(), Error> {
         match &self.engine_state {
-            EngineState::Ready { .. } => Ok(()),
-            EngineState::Failed(msg) => Err(Error::InternalError {
-                message: msg.clone(),
-            }),
-            EngineState::Uninitialized => match self.init_engine().await {
-                Ok((engine, subscriber_id)) => {
-                    // Seed queued gauges immediately so they reflect
-                    // persisted state before the first telemetry tick.
-                    self.recompute_metrics(&engine, &subscriber_id);
+            EngineState::Ready { .. } => return Ok(()),
+            EngineState::Failed(msg) => {
+                return Err(Error::InternalError {
+                    message: msg.clone(),
+                });
+            }
+            EngineState::Uninitialized => {}
+        }
+        match self.init_engine().await {
+            Ok((engine, subscriber_id)) => {
+                // Seed queued gauges immediately so they reflect
+                // persisted state before the first telemetry tick.
+                self.recompute_metrics(&engine, &subscriber_id);
 
-                    self.engine_state = EngineState::Ready {
-                        engine,
-                        subscriber_id,
-                    };
-                    Ok(())
-                }
-                Err(e) => {
-                    let msg = format!("failed to initialize Quiver engine: {}", e);
-                    self.engine_state = EngineState::Failed(msg.clone());
-                    Err(Error::InternalError { message: msg })
-                }
-            },
+                self.engine_state = EngineState::Ready {
+                    engine,
+                    subscriber_id,
+                };
+                Ok(())
+            }
+            Err(e) => {
+                let msg = format!("failed to initialize Quiver engine: {}", e);
+                self.engine_state = EngineState::Failed(msg.clone());
+                self.dir_lock = None;
+                Err(Error::InternalError { message: msg })
+            }
         }
     }
 
@@ -873,7 +885,7 @@ impl DurableBuffer {
     ///
     /// The configured `retention_size_cap` is divided by `num_cores` so that
     /// the total disk usage across all cores stays within the configured limit.
-    async fn init_engine(&self) -> Result<(Arc<QuiverEngine>, SubscriberId), Error> {
+    async fn init_engine(&mut self) -> Result<(Arc<QuiverEngine>, SubscriberId), Error> {
         let policy = self.config.retention_policy();
 
         // Divide the total size cap across all cores.
@@ -885,6 +897,7 @@ impl DurableBuffer {
         // Build the QuiverConfig from our DurableBufferConfig (same helper used
         // in new() for early validation, ensuring the two stay in sync).
         let core_data_dir = self.config.path.join(format!("core_{}", self.core_id));
+        self.dir_lock = Some(lock_data_dir(&core_data_dir, DIR_LOCK_TIMEOUT).await?);
         let quiver_config = Self::build_quiver_config(&self.config).with_data_dir(&core_data_dir);
 
         otel_info!(
@@ -1701,8 +1714,71 @@ impl DurableBuffer {
                 otel_info!("durable_buffer.shutdown.complete");
             }
         }
+        // The engine has finalized its segment and closed its WAL: a successor
+        // waiting for the directory can open it.
+        self.dir_lock = None;
 
         Ok(())
+    }
+}
+
+/// How long a new engine waits for the previous owner of its data directory (a
+/// generation being drained, or the process being replaced) to release it.
+const DIR_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Name of the lock file in a core's data directory.
+const DIR_LOCK_FILE: &str = "durable_buffer.lock";
+
+/// Takes the exclusive lock of `dir`, waiting up to `timeout` for its holder (OS
+/// advisory lock: released when the holder drops it or its process exits).
+async fn lock_data_dir(dir: &std::path::Path, timeout: Duration) -> Result<std::fs::File, Error> {
+    let io_error = |what: &str, e: std::io::Error| Error::InternalError {
+        message: format!("{what} {}: {e}", dir.display()),
+    };
+    std::fs::create_dir_all(dir).map_err(|e| io_error("cannot create", e))?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(DIR_LOCK_FILE))
+        .map_err(|e| io_error("cannot open the lock file of", e))?;
+    let start = Instant::now();
+    let mut waiting = false;
+    loop {
+        match file.try_lock() {
+            Ok(()) => {
+                if waiting {
+                    otel_info!(
+                        "durable_buffer.engine.lock_acquired",
+                        path = %dir.display(),
+                        waited_ms = start.elapsed().as_millis() as u64
+                    );
+                }
+                return Ok(file);
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if !waiting {
+                    otel_info!(
+                        "durable_buffer.engine.lock_wait",
+                        path = %dir.display(),
+                        message = "data directory in use by a previous instance; waiting for it to finish"
+                    );
+                    waiting = true;
+                }
+                if start.elapsed() >= timeout {
+                    return Err(Error::InternalError {
+                        message: format!(
+                            "data directory {} still in use by another instance after {timeout:?}",
+                            dir.display()
+                        ),
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(io_error("cannot lock", e));
+            }
+        }
     }
 }
 
@@ -1861,6 +1937,29 @@ pub static DURABLE_BUFFER_FACTORY: ProcessorFactory<OtapPdata> = ProcessorFactor
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn data_dir_lock_waits_for_the_previous_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = dir.path().join("core_0");
+        let first = lock_data_dir(&core, Duration::from_secs(1)).await.unwrap();
+
+        // Held: a second owner times out instead of sharing the directory.
+        let err = lock_data_dir(&core, Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("still in use"), "{err}");
+
+        // Released while the second one waits: it gets the directory.
+        let waiter = tokio::spawn({
+            let core = core.clone();
+            async move { lock_data_dir(&core, Duration::from_secs(5)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(first);
+        let second = waiter.await.unwrap().unwrap();
+        drop(second);
+    }
+
     #[test]
     fn wal_flush_interval_reaches_the_engine() {
         let config: DurableBufferConfig =
@@ -1951,7 +2050,7 @@ mod tests {
             max_in_flight: 1000,
         };
 
-        let processor = DurableBuffer::new(config, &pipeline_ctx).unwrap();
+        let mut processor = DurableBuffer::new(config, &pipeline_ctx).unwrap();
         let (engine, subscriber_id) = processor.init_engine().await.unwrap();
         (processor, engine, subscriber_id, temp_dir)
     }
