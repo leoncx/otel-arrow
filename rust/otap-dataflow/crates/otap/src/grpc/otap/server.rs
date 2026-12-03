@@ -249,6 +249,7 @@ impl ArrowLogsService for ArrowLogsServiceImpl {
         let output = ReceiverStream::new(rx);
 
         let peer_addr = peer_addr_from_extensions(request.extensions());
+        let headers = stream_headers(request.metadata());
         spawn_stream_handler::<Logs, _>(
             request.into_inner(),
             OtapArrowRecords::Logs,
@@ -258,6 +259,7 @@ impl ArrowLogsService for ArrowLogsServiceImpl {
             self.settings.clone(),
             tx,
             peer_addr,
+            headers,
         );
 
         Ok(Response::new(Box::pin(output) as Self::ArrowLogsStream))
@@ -278,6 +280,7 @@ impl ArrowMetricsService for ArrowMetricsServiceImpl {
         let output = ReceiverStream::new(rx);
 
         let peer_addr = peer_addr_from_extensions(request.extensions());
+        let headers = stream_headers(request.metadata());
         spawn_stream_handler::<Metrics, _>(
             request.into_inner(),
             OtapArrowRecords::Metrics,
@@ -287,6 +290,7 @@ impl ArrowMetricsService for ArrowMetricsServiceImpl {
             self.settings.clone(),
             tx,
             peer_addr,
+            headers,
         );
 
         Ok(Response::new(Box::pin(output) as Self::ArrowMetricsStream))
@@ -307,6 +311,7 @@ impl ArrowTracesService for ArrowTracesServiceImpl {
         let output = ReceiverStream::new(rx);
 
         let peer_addr = peer_addr_from_extensions(request.extensions());
+        let headers = stream_headers(request.metadata());
         spawn_stream_handler::<Traces, _>(
             request.into_inner(),
             OtapArrowRecords::Traces,
@@ -316,6 +321,7 @@ impl ArrowTracesService for ArrowTracesServiceImpl {
             self.settings.clone(),
             tx,
             peer_addr,
+            headers,
         );
 
         Ok(Response::new(Box::pin(output) as Self::ArrowTracesStream))
@@ -367,6 +373,24 @@ enum PendingResponse {
     },
 }
 
+/// The stream's gRPC metadata, captured once when the stream opens: every batch
+/// of the stream forms its context from it (as the OTLP server does per request).
+/// Binary values are decoded so propagation does not encode them twice.
+fn stream_headers(metadata: &tonic::metadata::MetadataMap) -> Arc<[(String, Vec<u8>)]> {
+    metadata
+        .iter()
+        .filter_map(|kv| match kv {
+            tonic::metadata::KeyAndValueRef::Ascii(key, value) => {
+                Some((key.as_str().to_owned(), value.as_bytes().to_vec()))
+            }
+            tonic::metadata::KeyAndValueRef::Binary(key, value) => value
+                .to_bytes()
+                .ok()
+                .map(|decoded| (key.as_str().to_owned(), decoded.to_vec())),
+        })
+        .collect()
+}
+
 fn spawn_stream_handler<T, F>(
     input_stream: Streaming<BatchArrowRecords>,
     otap_batch: F,
@@ -376,6 +400,7 @@ fn spawn_stream_handler<T, F>(
     settings: Settings,
     tx: tokio::sync::mpsc::Sender<Result<BatchStatus, Status>>,
     peer_addr: Option<SocketAddr>,
+    headers: Arc<[(String, Vec<u8>)]>,
 ) where
     T: OtapBatchStore + Send + 'static,
     F: Fn(T) -> OtapArrowRecords + Copy + Send + 'static,
@@ -390,6 +415,7 @@ fn spawn_stream_handler<T, F>(
         settings,
         tx,
         peer_addr,
+        headers,
     ));
 }
 
@@ -402,6 +428,7 @@ async fn handle_stream<T, F>(
     settings: Settings,
     tx: tokio::sync::mpsc::Sender<Result<BatchStatus, Status>>,
     peer_addr: Option<SocketAddr>,
+    headers: Arc<[(String, Vec<u8>)]>,
 ) where
     T: OtapBatchStore + Send + 'static,
     F: Fn(T) -> OtapArrowRecords + Copy + Send + 'static,
@@ -461,6 +488,7 @@ async fn handle_stream<T, F>(
                     settings.receiver_metrics.as_ref(),
                     &tx,
                     peer_addr,
+                    &headers,
                 )
                 .await {
                     Ok(Some(response)) => pending.push(response),
@@ -533,6 +561,7 @@ async fn accept_data<T: OtapBatchStore, F>(
     receiver_metrics: Option<&Arc<dyn OtapReceiverTelemetry>>,
     tx: &tokio::sync::mpsc::Sender<Result<BatchStatus, Status>>,
     peer_addr: Option<SocketAddr>,
+    headers: &[(String, Vec<u8>)],
 ) -> Result<Option<PendingResponseFuture>, ()>
 where
     F: Fn(T) -> OtapArrowRecords,
@@ -627,9 +656,13 @@ where
         None
     };
 
+    let pairs: Vec<(&str, &[u8])> = headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
     let (metadata, _stats) = effect_handler
         .form_context(Arrival {
-            headers: ArrivalHeaders::Pairs(&[]),
+            headers: ArrivalHeaders::Pairs(&pairs),
             identity: None,
             peer: peer_addr,
         })

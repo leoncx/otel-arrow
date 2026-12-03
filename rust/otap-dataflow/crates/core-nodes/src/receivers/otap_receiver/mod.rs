@@ -2784,6 +2784,137 @@ mod tests {
             });
     }
 
+    /// Scenario: an OTAP stream opened with `x-tenant-id: acme` sends two batches,
+    /// then an OTLP request on the same port (`serve_otlp`) sends `ecorp`, with a
+    /// capture policy for `x-tenant-id`.
+    /// Guarantees: every batch of the stream carries the stream's header in its
+    /// transport headers, and the OTLP request its own.
+    #[test]
+    fn test_otap_receiver_captures_stream_headers() {
+        use otel_arrow_dfe_config::context::ContextEntryName;
+        use otel_arrow_dfe_config::context::transport_policy::{
+            CaptureDefaults, CaptureRule, HeaderCapturePolicy,
+        };
+        use otel_arrow_dfe_pdata::proto::opentelemetry::collector::logs::v1::{
+            ExportLogsServiceRequest, logs_service_client::LogsServiceClient,
+        };
+        use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::{
+            LogRecord, ResourceLogs, ScopeLogs,
+        };
+        let test_runtime = TestRuntime::new();
+        let grpc_port = otel_arrow_dfe_test_net::pick_unused_loopback_tcp_port();
+        let grpc_endpoint = format!("http://127.0.0.1:{grpc_port}");
+        let node_config = Arc::new(NodeUserConfig::new_receiver_config(OTAP_RECEIVER_URN));
+        let telemetry_registry_handle =
+            otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle::new();
+        let controller_ctx =
+            otel_arrow_dfe_engine::context::ControllerContext::new(telemetry_registry_handle);
+        let pipeline_ctx =
+            controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
+        let config = serde_json::json!({
+            "listening_addr": format!("127.0.0.1:{grpc_port}"),
+            "response_stream_channel_size": 100,
+            "max_concurrent_requests": 100,
+            "wait_for_result": true,
+            "serve_otlp": true,
+        });
+        let receiver = ReceiverWrapper::shared(
+            OTAPReceiver::from_config(pipeline_ctx, &config).unwrap(),
+            test_node(test_runtime.config().name.clone()),
+            node_config,
+            test_runtime.config(),
+        );
+        let policy = HeaderCapturePolicy::new(
+            CaptureDefaults::default(),
+            vec![CaptureRule {
+                match_names: vec![ContextEntryName::try_from("x-tenant-id").unwrap()],
+                store_as: None,
+                sensitive: false,
+                value_kind: None,
+            }],
+        );
+        test_runtime
+            .set_receiver(receiver)
+            .with_capture_policy(Some(policy))
+            .run_test(move |ctx: TestContext<OtapPdata>| {
+                Box::pin(async move {
+                    // Without the headers, the validation fails and nothing is acknowledged:
+                    // bound the client and shut the receiver down either way (the harness
+                    // waits for the receiver first), so the test fails instead of hanging.
+                    let answered = timeout(Duration::from_secs(10), async {
+                        let mut arrow = ArrowLogsServiceClient::connect(grpc_endpoint.clone())
+                            .await
+                            .expect("OTAP client connects");
+                        #[allow(tail_expr_drop_order)]
+                        let logs_stream = stream! {
+                            let mut producer = Producer::new();
+                            for id in 0..2 {
+                                let mut logs_records = create_otap_batch(id, ArrowPayloadType::Logs);
+                                yield producer.produce_bar(&mut logs_records).unwrap();
+                            }
+                        };
+                        let mut request = tonic::Request::new(logs_stream);
+                        let _ = request
+                            .metadata_mut()
+                            .insert("x-tenant-id", "acme".parse().unwrap());
+                        let response = arrow
+                            .arrow_logs(request)
+                            .await
+                            .expect("OTAP stream answered");
+                        validate_batch_responses(
+                            response.into_inner(),
+                            0,
+                            "Successfully received",
+                            2,
+                            "logs",
+                        )
+                        .await;
+                        let mut otlp = LogsServiceClient::connect(grpc_endpoint.clone())
+                            .await
+                            .expect("OTLP client connects to the OTAP port");
+                        let mut request = tonic::Request::new(ExportLogsServiceRequest {
+                            resource_logs: vec![ResourceLogs {
+                                scope_logs: vec![ScopeLogs {
+                                    log_records: vec![LogRecord::default()],
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }],
+                        });
+                        let _ = request
+                            .metadata_mut()
+                            .insert("x-tenant-id", "ecorp".parse().unwrap());
+                        let _ = otlp.export(request).await.expect("OTLP request acknowledged");
+                    })
+                    .await;
+                    ctx.send_shutdown(Instant::now(), "Test")
+                        .await
+                        .expect("Failed to send Shutdown");
+                    answered.expect("Timed out waiting for the receiver to acknowledge");
+                }) as Pin<Box<dyn Future<Output = ()>>>
+            })
+            .run_validation_concurrent(|mut ctx: NotSendValidateContext<OtapPdata>| {
+                Box::pin(async move {
+                    for tenant in ["acme", "acme", "ecorp"] {
+                        let pdata = timeout(Duration::from_secs(3), ctx.recv())
+                            .await
+                            .expect("Timed out waiting for a batch")
+                            .expect("No batch received");
+                        let headers = pdata
+                            .transport_headers()
+                            .expect("the batch carries transport headers");
+                        let found: Vec<_> = headers.find_by_name("x-tenant-id").collect();
+                        assert_eq!(found.len(), 1);
+                        assert_eq!(found[0].value_as_str(), Some(tenant));
+                        let (_, ack) = next_ack(AckMsg::new(pdata)).expect("the batch waits");
+                        ctx.send_control_msg(NodeControlMsg::Ack(ack))
+                            .await
+                            .unwrap();
+                    }
+                }) as Pin<Box<dyn Future<Output = ()>>>
+            });
+    }
+
     // When wait_for_result is enabled, shutdown must resolve every in-flight batch
     // response stream to an explicit unavailable status instead of leaving the OTAP
     // client hanging on the server-side wait path.
