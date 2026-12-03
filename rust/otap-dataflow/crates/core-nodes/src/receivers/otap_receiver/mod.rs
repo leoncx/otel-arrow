@@ -894,6 +894,10 @@ impl shared::Receiver<OtapPdata> for OTAPReceiver {
                                 draining_deadline = Some(deadline);
                                 draining_reason = Some(reason);
                                 grpc_shutdown.cancel();
+                                // End the long-lived Arrow streams once their admitted
+                                // batches are answered, so the graceful server shutdown
+                                // does not wait for them until the deadline.
+                                stream_tasks.drain();
                             }
                         Ok(NodeControlMsg::Shutdown { deadline, reason }) => {
                             otel_info!("otap_receiver.shutdown");
@@ -2913,6 +2917,106 @@ mod tests {
                     }
                 }) as Pin<Box<dyn Future<Output = ()>>>
             });
+    }
+
+    /// Scenario: a client keeps an Arrow stream open after one batch (as exporters
+    /// do), then the receiver gets `DrainIngress` with a distant deadline.
+    /// Guarantees: the admitted batch is answered, the stream then ends with
+    /// `Unavailable` so the client reconnects elsewhere, and the receiver drains
+    /// without waiting for the deadline (the open stream used to hold the graceful
+    /// server shutdown until then).
+    #[test]
+    fn test_otap_receiver_drain_ends_open_streams() {
+        let test_runtime = TestRuntime::new();
+        let grpc_port = otel_arrow_dfe_test_net::pick_unused_loopback_tcp_port();
+        let grpc_endpoint = format!("http://127.0.0.1:{grpc_port}");
+        let node_config = Arc::new(NodeUserConfig::new_receiver_config(OTAP_RECEIVER_URN));
+        let telemetry_registry_handle =
+            otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle::new();
+        let controller_ctx =
+            otel_arrow_dfe_engine::context::ControllerContext::new(telemetry_registry_handle);
+        let pipeline_ctx =
+            controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
+        let config = serde_json::json!({
+            "listening_addr": format!("127.0.0.1:{grpc_port}"),
+            "response_stream_channel_size": 100,
+            "max_concurrent_requests": 100,
+            "wait_for_result": true,
+        });
+        let receiver = ReceiverWrapper::shared(
+            OTAPReceiver::from_config(pipeline_ctx, &config).unwrap(),
+            test_node(test_runtime.config().name.clone()),
+            node_config,
+            test_runtime.config(),
+        );
+        let started = Instant::now();
+        test_runtime
+            .set_receiver(receiver)
+            .run_test(move |ctx: TestContext<OtapPdata>| {
+                Box::pin(async move {
+                    let (batches, rx) = tokio::sync::mpsc::channel(4);
+                    let outcome = timeout(Duration::from_secs(10), async {
+                        let mut client = ArrowLogsServiceClient::connect(grpc_endpoint.clone())
+                            .await
+                            .expect("OTAP client connects");
+                        let mut producer = Producer::new();
+                        let mut records = create_otap_batch(0, ArrowPayloadType::Logs);
+                        batches
+                            .send(producer.produce_bar(&mut records).unwrap())
+                            .await
+                            .unwrap();
+                        let mut responses = client
+                            .arrow_logs(tokio_stream::wrappers::ReceiverStream::new(rx))
+                            .await
+                            .expect("OTAP stream answered")
+                            .into_inner();
+                        let first = responses
+                            .message()
+                            .await
+                            .expect("the batch is answered")
+                            .expect("a status for the batch");
+                        assert_eq!(first.status_code, 0, "{first:?}");
+                        ctx.send_control_msg(NodeControlMsg::DrainIngress {
+                            deadline: Instant::now() + Duration::from_secs(30),
+                            reason: "test drain".to_owned(),
+                        })
+                        .await
+                        .expect("drain sent");
+                        // The client's side stays open: the server ends the stream.
+                        let end = responses.message().await;
+                        drop(batches);
+                        end
+                    })
+                    .await;
+                    if !matches!(outcome, Ok(Err(_))) {
+                        // Stop the receiver before failing: the harness waits for it.
+                        ctx.send_shutdown(Instant::now(), "Test")
+                            .await
+                            .expect("Failed to send Shutdown");
+                    }
+                    let status = outcome
+                        .expect("Timed out: the open stream was not ended by the drain")
+                        .expect_err("the stream ends with an error status");
+                    assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+                }) as Pin<Box<dyn Future<Output = ()>>>
+            })
+            .run_validation_concurrent(|mut ctx: NotSendValidateContext<OtapPdata>| {
+                Box::pin(async move {
+                    let pdata = timeout(Duration::from_secs(3), ctx.recv())
+                        .await
+                        .expect("Timed out waiting for the batch")
+                        .expect("No batch received");
+                    let (_, ack) = next_ack(AckMsg::new(pdata)).expect("the batch waits");
+                    ctx.send_control_msg(NodeControlMsg::Ack(ack))
+                        .await
+                        .unwrap();
+                }) as Pin<Box<dyn Future<Output = ()>>>
+            });
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the receiver waited for the drain deadline: {:?}",
+            started.elapsed()
+        );
     }
 
     // When wait_for_result is enabled, shutdown must resolve every in-flight batch

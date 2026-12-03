@@ -100,6 +100,7 @@ impl Settings {
 pub struct OtapStreamTaskManager {
     tracker: TaskTracker,
     shutdown: CancellationToken,
+    drain: CancellationToken,
 }
 
 impl OtapStreamTaskManager {
@@ -109,6 +110,7 @@ impl OtapStreamTaskManager {
         Self {
             tracker: TaskTracker::new(),
             shutdown: CancellationToken::new(),
+            drain: CancellationToken::new(),
         }
     }
 
@@ -120,6 +122,18 @@ impl OtapStreamTaskManager {
     /// Cancels all currently tracked stream handlers.
     pub fn cancel(&self) {
         self.shutdown.cancel();
+    }
+
+    /// Asks every stream handler, current and future, to stop reading batches,
+    /// answer the ones it admitted, then end its stream with `Unavailable`.
+    ///
+    /// OTel Arrow streams are long-lived: clients keep them open until they fail,
+    /// so a graceful server shutdown alone would wait for them until the drain
+    /// deadline. Ending them lets the clients reconnect (to another receiver once
+    /// the listener is closed) and the receiver drain as soon as its admitted
+    /// batches are resolved.
+    pub fn drain(&self) {
+        self.drain.cancel();
     }
 
     /// Returns whether every tracked stream handler has finished.
@@ -436,6 +450,8 @@ async fn handle_stream<T, F>(
     let mut consumer = Consumer::default();
     let max_pending = settings.effective_max_concurrent_requests_per_stream();
     let mut pending = FuturesUnordered::<PendingResponseFuture>::new();
+    let drain = settings.stream_tasks.drain.clone();
+    let mut draining = false;
 
     loop {
         if flush_ready_pending_responses(&mut pending, &tx)
@@ -464,6 +480,11 @@ async fn handle_stream<T, F>(
         }
 
         tokio::select! {
+            biased;
+            _ = drain.cancelled() => {
+                draining = true;
+                break;
+            }
             response = pending.next(), if !pending.is_empty() => {
                 if let Some(response) = response
                     && send_pending_response(response, &tx).await.is_err()
@@ -503,6 +524,14 @@ async fn handle_stream<T, F>(
         if send_pending_response(response, &tx).await.is_err() {
             return;
         }
+    }
+
+    if draining {
+        // Batches the client sent after the last one read get no status: the
+        // client resends them on its next stream.
+        let _ = tx
+            .send(Err(Status::unavailable("receiver is shutting down")))
+            .await;
     }
 }
 
